@@ -1,0 +1,242 @@
+version: "3.8"
+
+networks:
+  bigdata-network:
+    driver: bridge
+
+volumes:
+  hadoop_namenode:
+  hadoop_datanode:
+  hadoop_historyserver:
+  kafka_data:
+  grafana_data:
+
+services:
+  # HADOOP ECOSYSTEM (HDFS)
+  namenode:
+    image: bde2020/hadoop-namenode:2.0.0-hadoop3.2.1-java8
+    container_name: namenode
+    restart: unless-stopped
+    ports:
+      - "9870:9870"
+      - "9000:9000"
+    volumes:
+      - hadoop_namenode:/hadoop/dfs/name
+    environment:
+      - CLUSTER_NAME=test
+      - CORE_CONF_fs_defaultFS=hdfs://namenode:9000
+      - HDFS_CONF_dfs_webhdfs_enabled=true
+    env_file:
+      - ./hadoop.env
+    networks:
+      - bigdata-network
+
+  datanode:
+    image: bde2020/hadoop-datanode:2.0.0-hadoop3.2.1-java8
+    container_name: datanode
+    restart: unless-stopped
+    volumes:
+      - hadoop_datanode:/hadoop/dfs/data
+    environment:
+      - SERVICE_PRECONDITION=namenode:9870
+      - CORE_CONF_fs_defaultFS=hdfs://namenode:9000
+      - HDFS_CONF_dfs_webhdfs_enabled=true
+    ports:
+      - "9864:9864"
+    env_file:
+      - ./hadoop.env
+    depends_on:
+      - namenode
+    networks:
+      - bigdata-network
+
+  hdfs-init:
+    image: bde2020/hadoop-base:2.0.0-hadoop3.2.1-java8
+    container_name: hdfs-init
+    depends_on:
+      - namenode
+      - datanode
+    volumes:
+      - ./init-hdfs.sh:/init-hdfs.sh
+    entrypoint: ["/bin/bash", "/init-hdfs.sh"]
+    networks:
+      - bigdata-network
+
+  historyserver:
+    image: bde2020/hadoop-historyserver:2.0.0-hadoop3.2.1-java8
+    container_name: historyserver
+    restart: unless-stopped
+    environment:
+      - SERVICE_PRECONDITION=namenode:9000 namenode:9870 datanode:9864
+    volumes:
+      - hadoop_historyserver:/hadoop/yarn/timeline
+    env_file:
+      - ./hadoop.env
+    networks:
+      - bigdata-network
+
+
+  iceberg-rest:
+    image: tabulario/iceberg-rest
+    container_name: iceberg-rest
+    depends_on:
+      - namenode
+      - datanode
+    ports:
+      - "8181:8181"
+    environment:
+      CATALOG_WAREHOUSE: hdfs://namenode:9000/user/hive/warehouse
+      CATALOG_IO__IMPL: org.apache.iceberg.hadoop.HadoopFileIO
+      CATALOG_HADOOP__FS_DEFAULT_FS: hdfs://namenode:9000
+    networks:
+      - bigdata-network
+
+  trino-coordinator:
+    image: trinodb/trino:450
+    container_name: trino-coordinator
+    ports:
+      - "8090:8080"
+    volumes:
+      - ./trino_conf:/etc/trino
+    networks:
+      - bigdata-network
+
+
+
+  # 3. KAFKA (KRaft mode without Zookeeper)
+  kafka:
+    image: confluentinc/cp-kafka:7.5.0
+    container_name: spark-kafka
+    hostname: kafka
+    restart: unless-stopped
+    ports:
+      - "9092:9092"
+      - "29092:29092"
+    environment:
+      CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: INTERNAL://:29092,EXTERNAL://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:29092,EXTERNAL://localhost:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: 'true'
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    networks:
+      - bigdata-network
+
+  akhq:
+      image: tchiotludo/akhq:latest
+      container_name: akhq
+      restart: unless-stopped
+      ports:
+        - "8085:8080"
+      environment:
+        AKHQ_CONFIGURATION: |
+          akhq:
+            connections:
+              docker-kafka-cluster:
+                properties:
+                  bootstrap.servers: "kafka:29092"
+      networks:
+        - bigdata-network
+
+  spark-master:
+    build:
+      context: .
+      dockerfile: spark/Dockerfile
+    container_name: spark-master
+    restart: unless-stopped
+    hostname: spark-master
+    command: >
+      /opt/spark/bin/spark-class org.apache.spark.deploy.master.Master
+        --host spark-master
+        --port 7077
+        --webui-port 8080
+    ports:
+      - "8080:8080"
+      - "7077:7077"
+      - "4040:4040"
+    volumes:
+      - ../:/app
+      - ./spark-defaults.conf:/opt/spark/conf/spark-defaults.conf
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks:
+      - bigdata-network
+
+  spark-worker-1:
+    build:
+      context: .
+      dockerfile: spark/Dockerfile
+    container_name: spark-worker-1
+    restart: unless-stopped
+    hostname: spark-worker-1
+    command: >
+      /opt/spark/bin/spark-class org.apache.spark.deploy.worker.Worker
+        spark://spark-master:7077
+        --webui-port 8081
+        --memory 2g
+        --cores 2
+    depends_on:
+      - spark-master
+    ports:
+      - "8081:8081"
+    volumes:
+      - ../:/app
+      - ./spark-defaults.conf:/opt/spark/conf/spark-defaults.conf
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks:
+      - bigdata-network
+
+  grafana:
+    image: grafana/grafana:latest
+    container_name: grafana
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      - GF_SECURITY_ADMIN_USER=hanhht
+      - GF_SECURITY_ADMIN_PASSWORD=hanhht123
+      - GF_INSTALL_PLUGINS=grafana-clock-panel
+    volumes:
+      - grafana_data:/var/lib/grafana
+    networks:
+      - bigdata-network
+
+
+  airflow:
+    image: apache/airflow:2.9.1-python3.10
+    container_name: airflow
+    restart: unless-stopped
+    ports:
+      - "8088:8080"
+    environment:
+      AIRFLOW__CORE__EXECUTOR: SequentialExecutor
+      AIRFLOW__CORE__LOAD_EXAMPLES: "False"
+    volumes:
+      - ../airflow/dags:/opt/airflow/dags
+      - ../:/app
+      - /var/run/docker.sock:/var/run/docker.sock
+    command: >
+      bash -c "
+      airflow db migrate &&
+      airflow users create
+      --username hanhht
+      --password hanhht
+      --firstname hanhht
+      --lastname hanhht
+      --role Admin
+      --email hanhht@gmail.com &&
+      airflow scheduler & airflow webserver
+      "
+    networks:
+      - bigdata-network

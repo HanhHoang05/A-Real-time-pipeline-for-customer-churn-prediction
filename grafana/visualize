@@ -1,0 +1,84 @@
+-- total customers
+SELECT COUNT(*) AS total_customers
+FROM customer_predictions;
+
+
+--churn count
+SELECT COUNT(*) AS churn_count
+FROM customer_predictions
+WHERE Prediction_Churn = 1
+
+--churn rate
+SELECT
+(
+    CAST(SUM(CASE WHEN Prediction_Churn = 1 THEN 1 ELSE 0 END) AS FLOAT)
+    / COUNT(*)
+) * 100 AS churn_rate
+FROM customer_predictions
+
+
+--Churn Rate by Gender
+SELECT 
+    Gender,
+    COUNT(*) as Total,
+    SUM(Prediction_Churn) as Churn_Count,
+    CAST(SUM(Prediction_Churn) * 100.0 / COUNT(*) AS DECIMAL(5,2)) as Churn_Rate_Pct
+FROM customer_predictions
+GROUP BY Gender
+ORDER BY Churn_Rate_Pct DESC
+
+
+
+-- Churn by Tenure
+SELECT
+    Tenure,
+    COUNT(*) AS total_churn
+FROM customer_predictions
+where Prediction_Churn = 1
+GROUP BY Tenure
+ORDER BY Tenure
+
+
+--Customer by Age
+SELECT
+    (Age / 10) * 10 AS age_group,
+    COUNT(*) AS total
+FROM customer_predictions
+GROUP BY (Age / 10) * 10
+ORDER BY age_group
+
+
+
+--Churn by Support Call
+SELECT 
+    CASE 
+        WHEN Support_Calls >= 5 THEN '5+ calls'
+        ELSE CAST(Support_Calls AS VARCHAR) + ' call' +
+             CASE WHEN Support_Calls = 1 THEN '' ELSE 's' END
+    END as Support_Group,
+    CAST(AVG(CAST(Prediction_Churn AS FLOAT)) * 100 AS DECIMAL(5,1)) as Churn_Rate_Pct,
+    COUNT(*) as Total
+FROM customer_predictions
+GROUP BY 
+    CASE WHEN Support_Calls >= 5 THEN 5 ELSE Support_Calls END,
+    CASE 
+        WHEN Support_Calls >= 5 THEN '5+ calls'
+        ELSE CAST(Support_Calls AS VARCHAR) + ' call' +
+             CASE WHEN Support_Calls = 1 THEN '' ELSE 's' END
+    END
+ORDER BY MIN(Support_Calls)
+
+
+
+--Churn Detect by Time
+SELECT 
+    DATEADD(SECOND, DATEDIFF(SECOND, '2000-01-01', createdtime) / 10 * 10, '2000-01-01') as time,
+    COUNT(*) as Records_Processed,
+    SUM(Prediction_Churn) as Churn_Detected,
+    COUNT(*) - SUM(Prediction_Churn) as Retain_Detected
+FROM customer_predictions
+WHERE createdtime >= DATEADD(MINUTE, -30, GETUTCDATE())
+GROUP BY DATEADD(SECOND, DATEDIFF(SECOND, '2000-01-01', createdtime) / 10 * 10, '2000-01-01')
+ORDER BY time
+
+
